@@ -93,7 +93,7 @@ void add_cmd_memory(void*, DkCmdBuf cmd, size_t minReqSize) {
     const uint32_t size = std::max<uint32_t>(want, 1u << 20);
     dklog("command memory: frame %llu needs more than its %u MiB slice; a %u KiB block for slot %u",
           (unsigned long long)R.frame + 1, kCmdSliceSize >> 20, size >> 10, g_slot);
-    DkMemBlock b = make_block(size, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached, "command overflow");
+    DkMemBlock b = make_block(size, kCmdMemFlags, "command overflow");
     s.cmdOverflow.push_back({b, size});
     s.cmdOverflowUsed = s.cmdOverflow.size();
     dkCmdBufAddMemory(cmd, b, 0, size);
@@ -186,7 +186,7 @@ void memory_init() {
     R.cmd = dkCmdBufCreate(&cm);
     char what[96];
     snprintf(what, sizeof what, "command memory ring (%u frames)", kFrames);
-    g_cmdMem = make_block(kFrames * kCmdSliceSize, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached, what);
+    g_cmdMem = make_block(kFrames * kCmdSliceSize, kCmdMemFlags, what);
     snprintf(what, sizeof what, "stream ring (%u frames: the renderer's own per-frame data)", kFrames);
     g_stream = make_block(kFrames * kStreamSliceSize, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached, what);
     g_streamCpu = static_cast<uint8_t*>(dkMemBlockGetCpuAddr(g_stream));

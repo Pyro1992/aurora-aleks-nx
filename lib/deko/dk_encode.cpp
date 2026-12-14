@@ -188,7 +188,11 @@ uint16_t work_group(GpuWork work) {
 struct GpuClock {
     bool have = false, logged = false;
     uint64_t cpu0 = 0, gpu0 = 0;
+#ifdef __SWITCH2__
+    double factor = 1.0;  // Switch 2: the CPU counter is 31.25 MHz too
+#else
     double factor = 31.25 / 19.2;
+#endif
     void sample(uint64_t cpuNs, uint64_t gpuNs) {
         if (!have) {
             have = true;
@@ -537,6 +541,9 @@ void draw_gx(const DrawCommand& cmd) {
     draw();
     g_stats.draws++;
     g_frame.workSinceTransfer = true;
+    swdk::sync_point("GX draw: module %016llx%s, %u vertices, %u indices, %u instances, ubo +0x%x, textures %s",
+                     (unsigned long long)main->moduleHash, pre ? " (with a prepass)" : "", d.vtxCount, d.indexCount,
+                     d.instanceCount, unsigned(d.uniformRange.offset), d.bindGroups.textureBindGroup ? "bound" : "none");
     maybe_submit();
 }
 
@@ -565,6 +572,8 @@ void draw_clear(const DrawCommand& cmd, uint32_t tw, uint32_t th) {
     dkCmdBufSetScissors(R.cmd, 0, &s, 1);
     g_cache.scValid = false;
     dkCmdBufDraw(R.cmd, DkPrimitive_Triangles, 3, 1, 0, 0);
+    swdk::sync_point("clear draw: module %016llx, target %ux%u, rect %d,%d %dx%d", (unsigned long long)p->moduleHash,
+                     tw, th, d.rect.x, d.rect.y, d.rect.width, d.rect.height);
     g_stats.clears++;
     g_frame.workSinceTransfer = true;
 }
@@ -593,6 +602,9 @@ void upload(const TextureUpload& u) {
     const DkImageRect rect = {u.tex.origin.x, u.tex.origin.y, u.tex.origin.z, w, h,
                               std::max<uint32_t>(u.size.depthOrArrayLayers, 1)};
     dkCmdBufCopyBufferToImage(R.cmd, &buf, &view, &rect, swdk::C.flipTexture ? uint32_t(DkBlitFlag_FlipY) : 0u);
+    swdk::sync_point("texture upload: %ux%u (of %ux%u, mip %u, format %d) at %u,%u, row %u bytes, from %s",
+                     w, h, t->width, t->height, mip, int(t->format), u.tex.origin.x, u.tex.origin.y, rowBytes,
+                     u.dkGpu ? "its own block" : "staging");
     if (u.dkBlock) swdk::block_free_deferred(static_cast<DkMemBlock>(u.dkBlock));
     g_stats.uploads++;
     g_stats.uploadBytes += uint64_t(rowBytes) * rows;
@@ -639,6 +651,9 @@ void copy_image(Tex* src, uint32_t srcMip, uint32_t sx, uint32_t sy, Tex* dst, u
     const DkImageRect sr = {sx, sy, 0, w, h, 1}, dr = {dx, dy, 0, w, h, 1};
     dkCmdBufCopyImage(R.cmd, &sv, &sr, &dv, &dr, 0);
     transfer_end();
+    swdk::sync_point("image copy: %ux%u from %ux%u mip %u (format %d) at %u,%u to %ux%u mip %u (format %d) at %u,%u%s", w, h,
+                     src->width, src->height, srcMip, int(src->format), sx, sy, dst->width, dst->height, dstMip,
+                     int(dst->format), dx, dy, src->compressed ? " (blocks)" : "");
     g_stats.copies++;
     gpu_mark(GpuWork::Copy);
 }
@@ -965,6 +980,9 @@ void encode_pass(FramePacket& frame, RenderPass& pass) {
         }
     }
     g_frame.workSinceTransfer = true;
+    swdk::sync_point("pass start '%s': %u colour targets %ux%u (format %d), depth %s (format %d)",
+                     pass.label.c_str(), count, tw, th, g_passColor ? int(g_passColor->format) : -1,
+                     depthPtr ? "yes" : "no", g_passDepth ? int(g_passDepth->format) : -1);
     // v1.1: what a mod's draw finds bound and what is put back after it (encoding.cpp does the same)
     const Viewport* lastViewport = nullptr;
     const ClipRect* lastScissor = nullptr;
@@ -1133,6 +1151,7 @@ bool fixed_draw(const char* module, const char* vsEntry, const char* fsEntry, co
     dkCmdBufBindVtxBufferState(R.cmd, nullptr, 0);
     dkCmdBufDraw(R.cmd, DkPrimitive_Triangles, 3, 1, 0, 0);
     if (target) barrier(DkBarrier_Fragments, DkInvalidateFlags_Image);
+    swdk::sync_point("fixed draw: %s (%s, %s) into %ux%u%s", module, vsEntry, fsEntry, w, h, target ? "" : " (current target)");
     invalidate_state();
     g_frame.workSinceTransfer = true;
     return true;

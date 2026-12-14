@@ -478,8 +478,23 @@ AuroraWindowSize get_window_size() {
   // reporting it after the console is docked. The panel is 1280x720 and the
   // dock outputs 1920x1080, and which of the two it is comes from the applet.
   const bool docked = appletGetOperationMode() == AppletOperationMode_Console;
+#if defined(__SWITCH2__)
+  // (switch2) a 1920x1080 panel; docked 1920x1080 unless COS_DK_DOCKED_HEIGHT says otherwise
+  native_fb_w = 1920;
+  native_fb_h = 1080;
+  if (docked) {
+    // the deko3d swapchain's docked size (device.cpp): 1920x1080, or COS_DK_DOCKED_HEIGHT=1440/2160
+    const char* e = getenv("COS_DK_DOCKED_HEIGHT");
+    const int h = e ? atoi(e) : 0;
+    if (h == 1440 || h == 2160) {
+      native_fb_w = h * 16 / 9;
+      native_fb_h = h;
+    }
+  }
+#else
   native_fb_w = docked ? 1920 : 1280;
   native_fb_h = docked ? 1080 : 720;
+#endif
 #endif
 
   int fb_w = native_fb_w;

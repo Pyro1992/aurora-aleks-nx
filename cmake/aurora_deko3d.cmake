@@ -49,34 +49,67 @@ if (NOT _dk_text MATCHES "disable_position_y_negation")
             src/tint/lang/glsl/writer/common/options.h "disable_position_y_negation")
 endif ()
 
-# --- deko3d 0.5.0 and uam 1.1.0 (built for the console) ---
-set(NX_ROOT "${DEVKITPRO}/libnx")  # uam's CMakeLists: the console build (no host threads, no tool)
-add_subdirectory("${_dk_sw}/deko3d" "${CMAKE_BINARY_DIR}/aurora_deko3d/deko3d" EXCLUDE_FROM_ALL)
-add_subdirectory("${_dk_sw}/uam" "${CMAKE_BINARY_DIR}/aurora_deko3d/uam" EXCLUDE_FROM_ALL)
-# (the Switch build defines SWITCH everywhere; it is a token of uam's GLSL parser)
-target_compile_options(uamlib PRIVATE -USWITCH)
-# uam's Mesa and the NVK driver's Mesa (libvulkan.a) share symbol names: the NRO links a copy of uamlib
-# whose clashing symbols are renamed (aurora_deko3d_uam_rename.cmake), aurora_uam.
-if (NOT NAGA_VULKAN_ROOT OR NOT EXISTS "${NAGA_VULKAN_ROOT}/lib/libvulkan.a")
-    message(FATAL_ERROR "AURORA_GFX_DEKO3D: NAGA_VULKAN_ROOT/lib/libvulkan.a (NVK's Mesa) is needed to rename uam's")
+if (NINTENDO_SWITCH2)
+    # --- Switch 2: drako3d (libounce) for deko3d, uam2rt (glslang -> SPIR-V -> DKSH) for uam ---
+    find_library(AURORA_DRAKO3D_LIB drako3d HINTS "${DEVKITPRO}/libounce/lib" NO_DEFAULT_PATH REQUIRED)
+    find_library(AURORA_UAM2RT_LIB uam2rt HINTS "${DEVKITPRO}/portlibs/switch2/lib" "${DEVKITPRO}/libounce/lib"
+            NO_DEFAULT_PATH REQUIRED)
+    add_library(deko3d_release STATIC IMPORTED GLOBAL)
+    set_target_properties(deko3d_release PROPERTIES IMPORTED_LOCATION "${AURORA_DRAKO3D_LIB}"
+            INTERFACE_INCLUDE_DIRECTORIES "${_dk_lib_dir}/switch2/include")
+    foreach (_o IN ITEMS ENABLE_OPT ENABLE_HLSL ENABLE_GLSLANG_BINARIES ENABLE_SPVREMAPPER GLSLANG_TESTS
+            GLSLANG_ENABLE_INSTALL BUILD_EXTERNAL ENABLE_PCH ENABLE_CTEST)
+        set(${_o} OFF CACHE BOOL "" FORCE)
+    endforeach ()
+    FetchContent_Declare(glslang
+            URL https://github.com/KhronosGroup/glslang/archive/refs/tags/16.0.0.tar.gz
+            DOWNLOAD_EXTRACT_TIMESTAMP FALSE EXCLUDE_FROM_ALL)
+    FetchContent_MakeAvailable(glslang)
+    # (the Switch build defines SWITCH everywhere; it is a token of glslang's GLSL parser, as of uam's)
+    foreach (_t IN ITEMS glslang MachineIndependent GenericCodeGen OSDependent SPIRV glslang-default-resource-limits)
+        if (TARGET ${_t})
+            target_compile_options(${_t} PRIVATE -USWITCH)
+        endif ()
+    endforeach ()
+    set(_dk_glslang_inc "${CMAKE_BINARY_DIR}/aurora_deko3d/glslang-include")
+    file(COPY "${glslang_SOURCE_DIR}/SPIRV/" DESTINATION "${_dk_glslang_inc}/glslang/SPIRV" FILES_MATCHING PATTERN "*.h")
+    add_library(aurora_uam STATIC "${_dk_lib_dir}/switch2/uam2rt_api.cpp")
+    target_include_directories(aurora_uam PUBLIC "${_dk_lib_dir}/switch2/include" PRIVATE "${_dk_glslang_inc}")
+    set_target_properties(aurora_uam PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
+    target_link_libraries(aurora_uam PRIVATE glslang::glslang glslang::SPIRV glslang::glslang-default-resource-limits
+            "${AURORA_UAM2RT_LIB}")
+    add_custom_target(aurora_uam_renamed)
+    find_program(AURORA_DEKO3D_UAM uam2 HINTS "${DEVKITPRO}/tools/bin" NO_DEFAULT_PATH REQUIRED)
+else ()
+    # --- deko3d 0.5.0 and uam 1.1.0 (built for the console) ---
+    set(NX_ROOT "${DEVKITPRO}/libnx")  # uam's CMakeLists: the console build (no host threads, no tool)
+    add_subdirectory("${_dk_sw}/deko3d" "${CMAKE_BINARY_DIR}/aurora_deko3d/deko3d" EXCLUDE_FROM_ALL)
+    add_subdirectory("${_dk_sw}/uam" "${CMAKE_BINARY_DIR}/aurora_deko3d/uam" EXCLUDE_FROM_ALL)
+    # (the Switch build defines SWITCH everywhere; it is a token of uam's GLSL parser)
+    target_compile_options(uamlib PRIVATE -USWITCH)
+    # uam's Mesa and the NVK driver's Mesa (libvulkan.a) share symbol names: the NRO links a copy of uamlib
+    # whose clashing symbols are renamed (aurora_deko3d_uam_rename.cmake), aurora_uam.
+    if (NOT NAGA_VULKAN_ROOT OR NOT EXISTS "${NAGA_VULKAN_ROOT}/lib/libvulkan.a")
+        message(FATAL_ERROR "AURORA_GFX_DEKO3D: NAGA_VULKAN_ROOT/lib/libvulkan.a (NVK's Mesa) is needed to rename uam's")
+    endif ()
+    set(_dk_uam_renamed "${CMAKE_BINARY_DIR}/aurora_deko3d/libuam_renamed.a")
+    add_custom_command(OUTPUT "${_dk_uam_renamed}"
+            COMMAND "${CMAKE_COMMAND}" -E copy "$<TARGET_FILE:uamlib>" "${_dk_uam_renamed}"
+            COMMAND "${CMAKE_COMMAND}" "-DUAM=${_dk_uam_renamed}" "-DOTHER=${NAGA_VULKAN_ROOT}/lib/libvulkan.a"
+                    "-DNM=${CMAKE_NM}" "-DOBJCOPY=${CMAKE_OBJCOPY}" "-DOUT=${CMAKE_BINARY_DIR}/aurora_deko3d/uam_renamed.txt"
+                    -P "${CMAKE_CURRENT_LIST_DIR}/aurora_deko3d_uam_rename.cmake"
+            DEPENDS uamlib "$<TARGET_FILE:uamlib>" "${CMAKE_CURRENT_LIST_DIR}/aurora_deko3d_uam_rename.cmake"
+            COMMENT "uam: renaming the symbols NVK's Mesa also defines"
+            VERBATIM)
+    add_custom_target(aurora_uam_renamed DEPENDS "${_dk_uam_renamed}")
+    add_library(aurora_uam STATIC IMPORTED GLOBAL)
+    set_target_properties(aurora_uam PROPERTIES IMPORTED_LOCATION "${_dk_uam_renamed}"
+            INTERFACE_INCLUDE_DIRECTORIES "${_dk_sw}/uam")
+    add_dependencies(aurora_uam aurora_uam_renamed)
+    find_program(AURORA_DEKO3D_UAM uam HINTS "${DEVKITPRO}/tools/bin" NO_DEFAULT_PATH REQUIRED)
 endif ()
-set(_dk_uam_renamed "${CMAKE_BINARY_DIR}/aurora_deko3d/libuam_renamed.a")
-add_custom_command(OUTPUT "${_dk_uam_renamed}"
-        COMMAND "${CMAKE_COMMAND}" -E copy "$<TARGET_FILE:uamlib>" "${_dk_uam_renamed}"
-        COMMAND "${CMAKE_COMMAND}" "-DUAM=${_dk_uam_renamed}" "-DOTHER=${NAGA_VULKAN_ROOT}/lib/libvulkan.a"
-                "-DNM=${CMAKE_NM}" "-DOBJCOPY=${CMAKE_OBJCOPY}" "-DOUT=${CMAKE_BINARY_DIR}/aurora_deko3d/uam_renamed.txt"
-                -P "${CMAKE_CURRENT_LIST_DIR}/aurora_deko3d_uam_rename.cmake"
-        DEPENDS uamlib "$<TARGET_FILE:uamlib>" "${CMAKE_CURRENT_LIST_DIR}/aurora_deko3d_uam_rename.cmake"
-        COMMENT "uam: renaming the symbols NVK's Mesa also defines"
-        VERBATIM)
-add_custom_target(aurora_uam_renamed DEPENDS "${_dk_uam_renamed}")
-add_library(aurora_uam STATIC IMPORTED GLOBAL)
-set_target_properties(aurora_uam PROPERTIES IMPORTED_LOCATION "${_dk_uam_renamed}"
-        INTERFACE_INCLUDE_DIRECTORIES "${_dk_sw}/uam")
-add_dependencies(aurora_uam aurora_uam_renamed)
 
 # --- the renderer's own shaders (ImGui, the 3x5 text): GLSL compiled by devkitPro's uam, embedded ---
-find_program(AURORA_DEKO3D_UAM uam HINTS "${DEVKITPRO}/tools/bin" NO_DEFAULT_PATH REQUIRED)
 set(_dk_gen "${CMAKE_BINARY_DIR}/aurora_deko3d/gen")
 file(MAKE_DIRECTORY "${_dk_gen}")
 set(_dk_embedded)

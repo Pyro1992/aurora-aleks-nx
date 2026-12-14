@@ -37,7 +37,12 @@ namespace swdk {
 constexpr uint32_t kDkshFileVersion = 1;
 constexpr size_t kDkshFileHeaderSize = 16;
 // uam's identity: version, upstream commit and the patch set of switch/uam/PATCHES.md
+#ifdef __SWITCH2__
+// Switch 2: glslang (Vulkan GLSL) -> SPIR-V -> uam2rt (drako3d, SM 8.6); never the Switch 1's DKSH
+constexpr char kDkshCompilerName[] = "uam2rt (libounce drako3d) + glslang 16.0.0 Vulkan GLSL, switch2 shim 2 (immediates in UBO 14)";
+#else
 constexpr char kDkshCompilerName[] = "uam 1.1.0 (devkitPro/uam 5a5afc2) + SwitchWakerHD patches 1-7 + SwitchWaker patch 8";
+#endif
 
 // FNV-1a over the compiler name, kTranslateRevision, the GX pipeline config version and the format
 uint64_t dksh_compiler_id(uint32_t gxConfigVersion);

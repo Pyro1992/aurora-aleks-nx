@@ -18,6 +18,10 @@
 #include <unistd.h>
 
 #include "dk.h"
+
+#include <atomic>
+#include <cstdarg>
+#include <cstring>
 #include "dk_aurora.h"
 
 #include <cstdio>
@@ -70,6 +74,18 @@ size_t heap_never_used_mib() {
 // of every call, warnings (result DkResult_Success) and errors, after which it traps. The release
 // library calls nothing on an error: it aborts with result 2359-xxxx.
 void debug_message(void*, const char* context, DkResult result, const char* message) {
+#if defined(__SWITCH2__)
+    // (switch2) drako3d reports a GPU fault through this callback, in many lines (OunceWakerHD 7d70a39): log them all
+    static std::atomic<int> errorLines{0};
+    if (message && strstr(message, "error state")) errorLines.store(400);
+    if (errorLines.load() > 0) {
+        errorLines.fetch_sub(1);
+        g_debugMessages++;
+        dklog("deko3d %s: %s (result %d)", context ? context : "?", message, int(result));
+        log_flush();
+        return;
+    }
+#endif
     if (result != DkResult_Success) {
         fatal("deko3d error in %s: result %d: %s (frame %llu)", context ? context : "?", int(result),
               message ? message : "", (unsigned long long)R.frame + 1);
@@ -132,7 +148,7 @@ const WindowConfig& window_config() {
         WindowConfig c;
         if (const char* e = getenv("COS_DK_WINDOW"); e && *e) {
             unsigned w = 0, h = 0;
-            if (sscanf(e, "%ux%u", &w, &h) == 2 && w >= 320 && h >= 180 && w <= 1920 && h <= 1080) {
+            if (sscanf(e, "%ux%u", &w, &h) == 2 && w >= 320 && h >= 180 && w <= 3840 && h <= 2160) {
                 c.mode = 2;
                 c.w = w;
                 c.h = h;
@@ -170,9 +186,26 @@ void window_wanted(uint32_t& w, uint32_t& h) {
         h = c.h;
         return;
     }
+#ifdef __SWITCH2__
+    // Switch 2: the handheld screen is 1920x1080 (120 Hz). Docked 1920x1080 too: the TV's 120 Hz mode is 1080p,
+    // and following the console's reported output made a loop (120 Hz asked -> TV to 1080p -> 4K reported again).
+    // COS_DK_DOCKED_HEIGHT=1440/2160 (deko3d.ini) gives a 4K-TV picture instead, at 60 Hz (frame_telemetry.cpp).
+    static const uint32_t forcedH = [] {
+        const long v = env_long("COS_DK_DOCKED_HEIGHT", 1080);
+        return v == 1440 || v == 2160 ? uint32_t(v) : 1080u;
+    }();
+    if (c.mode == 1 && docked == 1) {
+        h = forcedH;
+        w = forcedH * 16 / 9;
+    } else {
+        w = 1920;
+        h = 1080;
+    }
+#else
     const bool big = c.mode == 1 && docked == 1;
     w = big ? 1920 : 1280;
     h = big ? 1080 : 720;
+#endif
 }
 
 void init_swapchain() {
@@ -186,6 +219,13 @@ void init_swapchain() {
     }
     init_image(g_depth, g_depthMem, DkImageFormat_Z24S8, DkImageFlags_UsageRender | DkImageFlags_HwCompression,
                "test pattern depth buffer (Z24S8)");
+#ifdef __SWITCH2__
+    // the window's own size to the images' (otherwise libounce keeps its default and the compositor scales)
+    if (const Result mrc = nwindowSetModeDimensions(nwindowGetDefault(), R.width, R.height, R.width, R.height);
+        R_FAILED(mrc)) {
+        dklog("window: nwindowSetModeDimensions %ux%u: rc 0x%X", R.width, R.height, mrc);
+    }
+#endif
     DkSwapchainMaker m;
     dkSwapchainMakerDefaults(&m, R.device, nwindowGetDefault(), images, kSwapImages);
     dklog("creating the swapchain on the default window");
@@ -365,14 +405,17 @@ void frame_present(const ImDrawData* ui, PictureFn picture, void* user) {
     }();
     if (!(skipClear && g_pictureCoversTarget)) dkCmdBufClearColorFloat(R.cmd, 0, DkColorMask_RGBA, 0.0f, 0.0f, 0.0f, 1.0f);
     dkCmdBufClearDepthStencil(R.cmd, true, 1.0f, 0xFF, 0);
+    sync_point("present: swapchain image %d cleared (%ux%u)", slot, R.width, R.height);
     if (g_testPattern) {
         pattern_draw();
     } else if (picture) {
         picture(user, 1);
+        sync_point("present: the game's picture drawn");
         dkCmdBufSetViewportSwizzles(R.cmd, 0, &kIdentity, 1);  // (C.flipPresent)
         set_view(0, 0, R.width, R.height);
     }
     overlay_draw(ui);
+    sync_point("present: ImGui overlay drawn (%s)", ui ? "with lists" : "none");
     if (picture && !g_testPattern) picture(user, 2);  // (after ImGui: its GPU time)
     frame_end();
     const uint64_t t3 = now_ns();
@@ -444,8 +487,43 @@ void fatal(const char* format, ...) {
     abort();  // the crash report: backtrace, state, logs written out (switch/native/source/cos_switch.cpp)
 }
 
+char g_syncPrev[2][320];
+uint64_t g_syncCount = 0;
+void sync_point(const char* format, ...) {
+#if defined(__SWITCH2__)
+    static const long frames = env_long("COS_DK_SYNC", 0);
+#else
+    static const long frames = env_long("COS_DK_SYNC", 0);
+#endif
+    if (frames <= 0 || !R.frameOpen || R.frame + 1 > uint64_t(frames)) return;
+    char line[320];
+    va_list args;
+    va_start(args, format);
+    vsnprintf(line, sizeof line, format, args);
+    va_end(args);
+    if (g_syncCount == 0) dklog("sync check on (COS_DK_SYNC=%ld frames): every GPU operation waited for", frames);
+    submit_list();
+    dkQueueWaitIdle(R.queue);
+    g_syncCount++;
+    if (dkQueueIsInErrorState(R.queue)) {
+        svcSleepThread(300'000'000);
+        dklog("GPU FAULT after operation #%llu of frame %llu: %s", (unsigned long long)g_syncCount,
+              (unsigned long long)R.frame + 1, line);
+        dklog("  the operation before it: %s", g_syncPrev[0]);
+        dklog("  and before that: %s", g_syncPrev[1]);
+        fatal("GPU fault in a synced operation (frame %llu): %s", (unsigned long long)R.frame + 1, line);
+    }
+    memcpy(g_syncPrev[1], g_syncPrev[0], sizeof line);
+    memcpy(g_syncPrev[0], line, sizeof line);
+}
+
 void check_queue(const char* before) {
     if (!dkQueueIsInErrorState(R.queue)) return;
+#if defined(__SWITCH2__)
+    svcSleepThread(300'000'000);  // (switch2) drako3d's error report comes from its worker: give it time to arrive
+#endif
+    if (g_syncCount) dklog("GPU fault after unsynced work; the last synced operation (#%llu) was: %s",
+                           (unsigned long long)g_syncCount, g_syncPrev[0]);
     fatal("the deko3d queue is in an error state (a GPU fault) before %s of frame %llu; deko3d messages %d", before,
           (unsigned long long)R.frame + 1, g_debugMessages);
 }

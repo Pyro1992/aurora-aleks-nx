@@ -335,6 +335,8 @@ bool draw_rml(const void* payload, DkGpuAddr staging, uint32_t tw, uint32_t th) 
       dkCmdBufBindVtxBufferState(R.cmd, nullptr, 0);
       dkCmdBufDraw(R.cmd, DkPrimitive_Triangles, d.vertexCount, 1, 0, 0);
     }
+    swdk::sync_point("RmlUi draw: %s, %u indices, %u vertices", p->vertexBuffer ? "vertex buffer" : "no vertex buffer",
+                     unsigned(d.indexCount), unsigned(d.vertexCount));
   }
   // the encoder's state cache no longer knows what is bound
   invalidate_state();

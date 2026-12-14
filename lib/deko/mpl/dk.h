@@ -31,6 +31,14 @@ struct ImDrawData;
 
 namespace swdk {
 
+// (switch2) command memory: drako3d on the Switch 2 needs GPU-uncached command memory (OunceWakerHD 6520a45,
+// "On Switch 2 the command ring must be uncached"); a GPU-cached ring faults the queue within a few frames
+#if defined(__SWITCH2__)
+constexpr uint32_t kCmdMemFlags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuUncached;
+#else
+constexpr uint32_t kCmdMemFlags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached;
+#endif
+
 // ---- memory (memory.cpp) -------------------------------------------------------------------------
 // Per-frame resources come in kFrames slots; a slot is reused after its fence (the frame kFrames
 // earlier) has signalled. Aurora's own frame data (vertices, uniforms, indices, storage, texture
@@ -292,6 +300,9 @@ void host_alloc_thread();
 // The queue is in an error state after a GPU fault, and deko3d aborts on any call that touches it:
 // checked before each submit, acquire and present.
 void check_queue(const char* before);
+// (switch2 diagnostic) COS_DK_SYNC=N: for the first N frames (default 400 on the Switch 2) every GPU operation is
+// submitted and waited for at once; a GPU fault then names the operation that caused it
+void sync_point(const char* format, ...) __attribute__((format(printf, 1, 2)));
 // a run option switch (settings.ini [dev]): unset or empty -> def, "0" -> false, anything else -> true
 bool env_flag(const char* name, bool def);
 long env_long(const char* name, long def);
@@ -299,7 +310,11 @@ long env_long(const char* name, long def);
 inline uint64_t now_ns() {
     uint64_t ticks;
     asm volatile("mrs %0, cntpct_el0" : "=r"(ticks));
+#ifdef __SWITCH2__
+    return ticks * 32;  // Switch 2: 31.25 MHz
+#else
     return ticks * 625 / 12;  // 19.2 MHz
+#endif
 }
 
 }  // namespace swdk

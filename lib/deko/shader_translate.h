@@ -50,7 +50,13 @@ enum class BindingScheme : uint8_t {
 };
 
 // Slot 15 of each stage holds the immediates block (Aurora's DrawImmediateData, 64 bytes).
+#if defined(__SWITCH2__)
+// (switch2) drako3d/uam2 put uniform buffer N in hardware constant buffer N + 3 and the hardware has 18 (0 to 17):
+// slot 15 would be constant buffer 18, and the first draw reading it faults the GPU. 14 is the last usable slot.
+constexpr uint32_t kImmediatesUboSlot = 14;
+#else
 constexpr uint32_t kImmediatesUboSlot = 15;
+#endif
 // Changes whenever this file's output for the same input changes (Tint options, post-pass rules):
 // part of the DKSH cache's compiler id.
 constexpr uint32_t kTranslateRevision = 1;

@@ -323,6 +323,7 @@ bool read_texture(WGPUTexture texture, std::vector<uint8_t>& pixels, uint32_t& w
         g_rbCmd = dkCmdBufCreate(&cm);
         DkMemBlockMaker mm;
         dkMemBlockMakerDefaults(&mm, R.device, kRbCmdSize);
+        mm.flags = swdk::kCmdMemFlags;
         g_rbCmdMem = dkMemBlockCreate(&mm);
     }
     // what the frame recorded so far goes first (the copy reads its results)

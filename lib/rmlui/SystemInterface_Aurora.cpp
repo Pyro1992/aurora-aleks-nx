@@ -43,6 +43,14 @@ bool start_text_input(SDL_Window* window, InputType type) {
 
 SystemInterface_Aurora::SystemInterface_Aurora() : SystemInterface_SDL(window::get_sdl_window()) {}
 
+int SystemInterface_Aurora::TranslateString(Rml::String& translated, const Rml::String& input) {
+  if (translate(input, translated)) {
+    return 1;
+  }
+  translated = input;
+  return 0;
+}
+
 void SystemInterface_Aurora::SetInputType(InputType type) noexcept { mTextInputType = type; }
 
 void SystemInterface_Aurora::ActivateKeyboard(Rml::Vector2f caret_position, float line_height) {

@@ -21,6 +21,16 @@
 #include "webgpu/gpu.hpp"
 
 namespace aurora::rmlui {
+namespace {
+Translator g_translator;
+} // namespace
+
+void set_translator(Translator translator) { g_translator = std::move(translator); }
+
+bool translate(const std::string& in, std::string& out) {
+  return g_translator && g_translator(in, out);
+}
+
 Rml::Context* g_context = nullptr;
 FileInterface_SDL* g_fileInterface = nullptr;
 

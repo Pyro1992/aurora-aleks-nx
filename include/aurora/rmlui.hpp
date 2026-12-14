@@ -31,6 +31,12 @@ void set_ui_scale(float scale) noexcept;
 float get_ui_scale() noexcept;
 void set_glass_light_dir(float x, float y) noexcept;
 
+// Optional UI text translation. Called for every RML text node RmlUi creates;
+// return true and fill `out` to replace `in`.
+using Translator = std::function<bool(const std::string& in, std::string& out)>;
+void set_translator(Translator translator);
+bool translate(const std::string& in, std::string& out);
+
 struct RuntimeTexture {
   uint32_t width = 0;
   uint32_t height = 0;

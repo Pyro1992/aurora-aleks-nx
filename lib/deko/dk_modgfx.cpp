@@ -45,6 +45,8 @@
 #include "gfx/resources.hpp"
 #include "webgpu/gpu.hpp"
 
+#include <sys/stat.h>
+
 #include <algorithm>
 #include <atomic>
 #include <cstring>
@@ -376,6 +378,79 @@ bool vertex_format(WGPUVertexFormat f, DkVtxAttribSize& size, DkVtxAttribType& t
 
 // one stage of a module: translated and compiled now (the uam worker; a pipeline of the local DKSH cache is
 // ready at once), as Dawn's pipeline creation is synchronous
+// (switch2) mods' WGSL -> GLSL translations kept on the card: Tint takes ~25 ms per entry point, and Twilit
+// Essentials makes ~55 of them while it starts (seconds of a slow main menu on every start). Keyed by the
+// translator's revision, the stage, the entry point asked for and the WGSL; the file repeats the key text's hash
+// and length, and anything that does not read back whole is ignored (translated again and rewritten).
+constexpr const char* kGlslCacheDir = "sdmc:/switch/dusklight/cache/mod_glsl";
+std::string glsl_cache_path(uint64_t key) {
+    char path[96];
+    snprintf(path, sizeof path, "%s/%016llx.bin", kGlslCacheDir, (unsigned long long)key);
+    return path;
+}
+uint64_t glsl_cache_key(const std::string& wgsl, const std::string& entry, ShaderStage stage, size_t* keyLen) {
+    std::string key = "modglsl " + std::to_string(swdk::kTranslateRevision) + " " + std::to_string(int(stage)) + " " +
+                      entry + "\n";
+    key += wgsl;
+    *keyLen = key.size();
+    return swdk::glsl_hash(key);
+}
+bool glsl_cache_read(uint64_t key, size_t keyLen, std::string& entry, swdk::TranslateResult& r) {
+    FILE* f = fopen(glsl_cache_path(key).c_str(), "rb");
+    if (!f) return false;
+    bool ok = false;
+    uint64_t head[2] = {};
+    uint32_t n[4] = {};  // entry, bindings, samplers, glsl
+    if (fread(head, sizeof head, 1, f) == 1 && head[0] == key && head[1] == keyLen && fread(n, sizeof n, 1, f) == 1 &&
+        n[0] < 256 && n[1] < 4096 && n[2] < 4096 && n[3] < (8u << 20)) {
+        std::string e(n[0], '\0');
+        std::vector<swdk::SlotBinding> b(n[1]);
+        std::vector<swdk::SamplerSource> sm(n[2]);
+        std::string g(n[3], '\0');
+        uint32_t imm = 0;
+        ok = (n[0] == 0 || fread(e.data(), n[0], 1, f) == 1) &&
+             (n[1] == 0 || fread(b.data(), sizeof(swdk::SlotBinding) * n[1], 1, f) == 1) &&
+             (n[2] == 0 || fread(sm.data(), sizeof(swdk::SamplerSource) * n[2], 1, f) == 1) &&
+             (n[3] == 0 || fread(g.data(), n[3], 1, f) == 1) && fread(&imm, sizeof imm, 1, f) == 1;
+        if (ok) {
+            entry = std::move(e);
+            r.ok = true;
+            r.glsl = std::move(g);
+            r.bindings = std::move(b);
+            r.samplers = std::move(sm);
+            r.immediateSize = imm;
+        }
+    }
+    fclose(f);
+    return ok;
+}
+void glsl_cache_write(uint64_t key, size_t keyLen, const std::string& entry, const swdk::TranslateResult& r) {
+    static bool dirs = false;
+    if (!dirs) {
+        dirs = true;
+        mkdir("sdmc:/switch/dusklight/cache", 0777);
+        mkdir(kGlslCacheDir, 0777);
+    }
+    const std::string path = glsl_cache_path(key), tmp = path + ".tmp";
+    FILE* f = fopen(tmp.c_str(), "wb");
+    if (!f) return;
+    const uint64_t head[2] = {key, keyLen};
+    const uint32_t n[4] = {uint32_t(entry.size()), uint32_t(r.bindings.size()), uint32_t(r.samplers.size()),
+                           uint32_t(r.glsl.size())};
+    bool ok = fwrite(head, sizeof head, 1, f) == 1 && fwrite(n, sizeof n, 1, f) == 1;
+    if (ok && n[0]) ok = fwrite(entry.data(), n[0], 1, f) == 1;
+    if (ok && n[1]) ok = fwrite(r.bindings.data(), sizeof(swdk::SlotBinding) * n[1], 1, f) == 1;
+    if (ok && n[2]) ok = fwrite(r.samplers.data(), sizeof(swdk::SamplerSource) * n[2], 1, f) == 1;
+    if (ok && n[3]) ok = fwrite(r.glsl.data(), n[3], 1, f) == 1;
+    if (ok) ok = fwrite(&r.immediateSize, sizeof r.immediateSize, 1, f) == 1;
+    ok = fclose(f) == 0 && ok;
+    if (ok) {
+        remove(path.c_str());
+        ok = rename(tmp.c_str(), path.c_str()) == 0;
+    }
+    if (!ok) remove(tmp.c_str());
+}
+
 bool stage_code(WGPUShaderModule module, WGPUStringView entryPoint, ShaderStage stage, StageCode& out,
                 std::string& error) {
     std::string wgsl;
@@ -389,15 +464,24 @@ bool stage_code(WGPUShaderModule module, WGPUStringView entryPoint, ShaderStage 
         wgsl = it->second.wgsl;
     }
     swdk::TranslateResult r;
+    const uint64_t t0 = swdk::now_ns();
+    bool cached = false;
     {
         std::lock_guard<std::mutex> lock(translate_mutex());
         std::string entry = view_string(entryPoint);
+        size_t keyLen = 0;
+        const uint64_t key = glsl_cache_key(wgsl, entry, stage, &keyLen);
+        std::string cachedEntry;
+        if (glsl_cache_read(key, keyLen, cachedEntry, r)) {
+            cached = true;
+            entry = cachedEntry;
+        }
         // aleks2 (v1.1-beta2): Tint's resolver recurses deep, and a mod may create its pipeline from wherever it draws:
         // DoF HQ does it in its custom draw, on the render worker, whose default libnx stack Tint overflowed
         // (AnalyzeUniformity). Tint runs on a thread of its own with 1 MiB, as the pipeline compilation thread does.
-        bool ran = false;
+        bool ran = cached;
         thread::LargeStackThread translator;
-        if (translator.start(kTintStack, [&] {
+        if (!cached && translator.start(kTintStack, [&] {
                 if (entry.empty()) entry = swdk::entry_point_of(wgsl, stage, &error);
                 if (!entry.empty()) r = swdk::wgsl_to_glsl(wgsl, entry, stage, swdk::BindingScheme::Sequential);
                 ran = true;
@@ -411,7 +495,9 @@ bool stage_code(WGPUShaderModule module, WGPUStringView entryPoint, ShaderStage 
         }
         if (entry.empty()) return false;
         out.name = entry;
+        if (!cached && r.ok) glsl_cache_write(key, keyLen, entry, r);
     }
+    const uint64_t t1 = swdk::now_ns();
     if (!r.ok) {
         error = r.error.substr(0, 300);
         return false;
@@ -422,6 +508,8 @@ bool stage_code(WGPUShaderModule module, WGPUStringView entryPoint, ShaderStage 
         error = "uam does not compile it";
         return false;
     }
+    dklog("mods' gfx: %s translated in %.1f ms (%s), compiled/loaded in %.1f ms", out.name.c_str(),
+          double(t1 - t0) / 1e6, cached ? "from the card" : "Tint", double(swdk::now_ns() - t1) / 1e6);
     out.bindings = std::move(r.bindings);
     out.samplers = std::move(r.samplers);
     // (switch2 diagnostic) every mod stage once, with its slots: deko3d has 8 image, 32 texture, 14/6 uniform slots
@@ -1009,7 +1097,12 @@ void dkw_BindGroupRelease(WGPUBindGroup g) { group_release(g); }
 
 WGPUShaderModule dkw_DeviceCreateShaderModule(WGPUDevice device, const WGPUShaderModuleDescriptor* d) {
     MOD_TRACE_CALL();
-    WGPUShaderModule m = on_large_stack([&] { return wgpuDeviceCreateShaderModule(device, d); });
+    WGPUShaderModule m = on_large_stack([&] {
+        const uint64_t t = swdk::now_ns();
+        auto made = wgpuDeviceCreateShaderModule(device, d);
+        dklog("mods' gfx: Dawn's shader module took %.1f ms", double(swdk::now_ns() - t) / 1e6);
+        return made;
+    });
     if (!m || !d || !aurora_dk_active()) return m;
     for (const WGPUChainedStruct* c = d->nextInChain; c; c = c->next) {
         if (c->sType != WGPUSType_ShaderSourceWGSL) continue;
@@ -1038,7 +1131,12 @@ void dkw_ShaderModuleRelease(WGPUShaderModule m) {
 
 WGPURenderPipeline dkw_DeviceCreateRenderPipeline(WGPUDevice device, const WGPURenderPipelineDescriptor* d) {
     MOD_TRACE_CALL();
-    WGPURenderPipeline p = on_large_stack([&] { return wgpuDeviceCreateRenderPipeline(device, d); });
+    WGPURenderPipeline p = on_large_stack([&] {
+        const uint64_t t = swdk::now_ns();
+        auto made = wgpuDeviceCreateRenderPipeline(device, d);
+        dklog("mods' gfx: Dawn's render pipeline took %.1f ms", double(swdk::now_ns() - t) / 1e6);
+        return made;
+    });
     if (!p || !d || !aurora_dk_active()) return p;
     ModPipe* pipe = build_render(*d);
     std::unique_lock<std::shared_mutex> lock(g_mutex);
@@ -1047,7 +1145,12 @@ WGPURenderPipeline dkw_DeviceCreateRenderPipeline(WGPUDevice device, const WGPUR
 }
 WGPUComputePipeline dkw_DeviceCreateComputePipeline(WGPUDevice device, const WGPUComputePipelineDescriptor* d) {
     MOD_TRACE_CALL();
-    WGPUComputePipeline p = on_large_stack([&] { return wgpuDeviceCreateComputePipeline(device, d); });
+    WGPUComputePipeline p = on_large_stack([&] {
+        const uint64_t t = swdk::now_ns();
+        auto made = wgpuDeviceCreateComputePipeline(device, d);
+        dklog("mods' gfx: Dawn's compute pipeline took %.1f ms", double(swdk::now_ns() - t) / 1e6);
+        return made;
+    });
     if (!p || !d || !aurora_dk_active()) return p;
     ModPipe* pipe = build_compute(*d);
     std::unique_lock<std::shared_mutex> lock(g_mutex);

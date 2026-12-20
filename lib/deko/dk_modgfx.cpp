@@ -35,6 +35,7 @@
 #include "dk_objects.hpp"
 #include "dk_pipeline.hpp"
 #include "dk_runtime.hpp"
+#include "mpl/dk.h"
 #include "dksh_file.h"
 #include "shader_translate.h"
 #include "../thread.hpp"
@@ -1176,6 +1177,7 @@ void dkw_RenderPassEncoderDraw(WGPURenderPassEncoder p, uint32_t vertices, uint3
     if (!prepare_draw(*m)) return;
     dkCmdBufDraw(R.cmd, m->st.pipe->primitive, vertices, instances, firstVertex, firstInstance);
     encode_stats().draws++;
+    swdk::sync_point("mod draw: pipeline %p, %u vertices, %u instances", (void*)m->st.pipe, vertices, instances);
 }
 void dkw_RenderPassEncoderDrawIndexed(WGPURenderPassEncoder p, uint32_t indices, uint32_t instances,
                                       uint32_t firstIndex, int32_t baseVertex, uint32_t firstInstance) {
@@ -1191,6 +1193,8 @@ void dkw_RenderPassEncoderDrawIndexed(WGPURenderPassEncoder p, uint32_t indices,
     dkCmdBufBindIdxBuffer(R.cmd, m->st.indexFormat, addr);
     dkCmdBufDrawIndexed(R.cmd, m->st.pipe->primitive, indices, instances, firstIndex, baseVertex, firstInstance);
     encode_stats().draws++;
+    swdk::sync_point("mod indexed draw: pipeline %p, %u indices from %u, base vertex %d, %u instances",
+                     (void*)m->st.pipe, indices, firstIndex, baseVertex, instances);
 }
 void dkw_RenderPassEncoderEnd(WGPURenderPassEncoder p) {
     ModPass* m = as_pass(p);
@@ -1237,6 +1241,7 @@ void dkw_ComputePassEncoderDispatchWorkgroups(WGPUComputePassEncoder p, uint32_t
     dkCmdBufDispatchCompute(R.cmd, x, y, z);
     // WebGPU: each dispatch sees the writes of the ones before it
     dkCmdBufBarrier(R.cmd, DkBarrier_Full, kGpuWritten);
+    swdk::sync_point("mod dispatch: pipeline %p, %ux%ux%u groups", (void*)pipe, x, y, z);
 }
 void dkw_ComputePassEncoderEnd(WGPUComputePassEncoder p) {
     ModCompute* m = as_compute(p);
@@ -1344,6 +1349,7 @@ void dkw_CommandEncoderCopyBufferToBuffer(WGPUCommandEncoder e, WGPUBuffer src, 
     dkCmdBufCopyBuffer(R.cmd, from, to, uint32_t(std::min({fromSize, toSize, uint64_t(0xFFFFFFFFu)})));
     barrier_after_writes();
     encode_stats().copies++;
+    swdk::sync_point("mod copy (%s)", __func__);
 }
 void dkw_CommandEncoderCopyTextureToTexture(WGPUCommandEncoder e, const WGPUTexelCopyTextureInfo* src,
                                             const WGPUTexelCopyTextureInfo* dst, const WGPUExtent3D* size) {
@@ -1373,6 +1379,7 @@ void dkw_CommandEncoderCopyTextureToTexture(WGPUCommandEncoder e, const WGPUTexe
     dkCmdBufCopyImage(R.cmd, &sv, &sr, &dv, &dr, 0);
     barrier_after_writes();
     encode_stats().copies++;
+    swdk::sync_point("mod copy (%s)", __func__);
 }
 // switch2: a buffer-to-texture upload (Twilit Essentials 3.3.9 uploads its textures this way when a save loads), as
 // modgfx_flush_writes does for QueueWriteTexture: rows of blocks for compressed formats, the buffer's own pitch.
@@ -1412,6 +1419,7 @@ void dkw_CommandEncoderCopyBufferToTexture(WGPUCommandEncoder e, const WGPUTexel
     dkCmdBufCopyBufferToImage(R.cmd, &cb, &view, &rect, 0);
     barrier_after_writes();
     encode_stats().copies++;
+    swdk::sync_point("mod copy (%s)", __func__);
 }
 void dkw_CommandEncoderAddRef(WGPUCommandEncoder e) {
     if (!as_encoder(e)) wgpuCommandEncoderAddRef(e);

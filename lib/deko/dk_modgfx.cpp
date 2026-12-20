@@ -158,6 +158,7 @@ std::unordered_map<const void*, Group> g_groups;
 
 struct StageCode {
     swdk::ShaderEntry* entry = nullptr;
+    std::string name;  // (switch2 diagnostic) the WGSL entry point, for the mod trace
     std::vector<SlotBinding> bindings;
     std::vector<swdk::SamplerSource> samplers;
 };
@@ -370,6 +371,7 @@ bool stage_code(WGPUShaderModule module, WGPUStringView entryPoint, ShaderStage 
             r = swdk::wgsl_to_glsl(wgsl, entry, stage, swdk::BindingScheme::Sequential);
         }
         if (entry.empty()) return false;
+        out.name = entry;
     }
     if (!r.ok) {
         error = r.error.substr(0, 300);
@@ -383,7 +385,30 @@ bool stage_code(WGPUShaderModule module, WGPUStringView entryPoint, ShaderStage 
     }
     out.bindings = std::move(r.bindings);
     out.samplers = std::move(r.samplers);
+    // (switch2 diagnostic) every mod stage once, with its slots: deko3d has 8 image, 32 texture, 14/6 uniform slots
+    {
+        std::string list;
+        unsigned counts[5] = {};
+        for (const SlotBinding& b : out.bindings) {
+            static const char kKind[] = "USTIi";  // Uniform Storage Texture Immediates image
+            const unsigned k = unsigned(b.kind);
+            if (k < 5) counts[k]++;
+            char one[32];
+            snprintf(one, sizeof one, " %c%u=%u.%u", k < 5 ? kKind[k] : '?', b.slot, b.group, b.binding);
+            if (list.size() < 400) list += one;
+        }
+        dklog("mods' gfx: stage %s (%s): %u uniform, %u storage buffer, %u texture, %u image slots:%s", out.name.c_str(),
+              stage == ShaderStage::Compute ? "compute" : stage == ShaderStage::Vertex ? "vertex" : "fragment",
+              counts[0], counts[1], counts[2], counts[4], list.c_str());
+    }
     return true;
+}
+
+// (switch2 diagnostic) COS_DK_MODTRACE=1 (deko3d.ini): each mod draw, dispatch and copy is logged before it is sent,
+// so with log.flag the last line of a log that ends in a crash names the mod operation that the GPU died on
+bool mod_trace() {
+    static const bool on = swdk::env_long("COS_DK_MODTRACE", 0) != 0;
+    return on;
 }
 
 void defaults(ModPipe* p) {
@@ -1175,6 +1200,8 @@ void dkw_RenderPassEncoderDraw(WGPURenderPassEncoder p, uint32_t vertices, uint3
     ModPass* m = as_pass(p);
     if (!m) return wgpuRenderPassEncoderDraw(p, vertices, instances, firstVertex, firstInstance);
     if (!prepare_draw(*m)) return;
+    if (mod_trace()) dklog("mod trace: draw %s/%s, %u vertices, %u instances", m->st.pipe->vs.name.c_str(),
+                           m->st.pipe->fs.name.c_str(), vertices, instances);
     dkCmdBufDraw(R.cmd, m->st.pipe->primitive, vertices, instances, firstVertex, firstInstance);
     encode_stats().draws++;
     swdk::sync_point("mod draw: pipeline %p, %u vertices, %u instances", (void*)m->st.pipe, vertices, instances);
@@ -1190,6 +1217,9 @@ void dkw_RenderPassEncoderDrawIndexed(WGPURenderPassEncoder p, uint32_t indices,
         return;
     }
     if (!prepare_draw(*m)) return;
+    if (mod_trace()) dklog("mod trace: indexed draw %s/%s, %u indices from %u, %u instances, index buffer %llu bytes",
+                           m->st.pipe->vs.name.c_str(), m->st.pipe->fs.name.c_str(), indices, firstIndex, instances,
+                           (unsigned long long)size);
     dkCmdBufBindIdxBuffer(R.cmd, m->st.indexFormat, addr);
     dkCmdBufDrawIndexed(R.cmd, m->st.pipe->primitive, indices, instances, firstIndex, baseVertex, firstInstance);
     encode_stats().draws++;
@@ -1235,6 +1265,7 @@ void dkw_ComputePassEncoderDispatchWorkgroups(WGPUComputePassEncoder p, uint32_t
     ModPipe* pipe = m->st.pipe;
     if (!runnable(pipe, true) || !usable(pipe, pipe->cs.entry)) return;
     if (x == 0 || y == 0 || z == 0) return;
+    if (mod_trace()) dklog("mod trace: dispatch %s, %ux%ux%u groups", pipe->cs.name.c_str(), x, y, z);
     const DkShader* sh[] = {&pipe->cs.entry->shader};
     bind_shaders(sh, 1, DkStageFlag_Compute);
     bind_stage(DkStage_Compute, pipe->cs, m->st);

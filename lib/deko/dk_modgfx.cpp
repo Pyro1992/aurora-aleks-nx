@@ -1374,6 +1374,45 @@ void dkw_CommandEncoderCopyTextureToTexture(WGPUCommandEncoder e, const WGPUTexe
     barrier_after_writes();
     encode_stats().copies++;
 }
+// switch2: a buffer-to-texture upload (Twilit Essentials 3.3.9 uploads its textures this way when a save loads), as
+// modgfx_flush_writes does for QueueWriteTexture: rows of blocks for compressed formats, the buffer's own pitch.
+void dkw_CommandEncoderCopyBufferToTexture(WGPUCommandEncoder e, const WGPUTexelCopyBufferInfo* src,
+                                           const WGPUTexelCopyTextureInfo* dst, const WGPUExtent3D* size) {
+    if (!as_encoder(e)) return wgpuCommandEncoderCopyBufferToTexture(e, src, dst, size);
+    Tex* t = find_texture(dst->texture);
+    if (!t || !t->valid || dst->mipLevel >= t->mips || size->width == 0 || size->height == 0) {
+        fail_once("a buffer-to-texture copy deko3d cannot do (unknown texture or level)");
+        return;
+    }
+    const FormatInfo f = format_info(t->wformat);
+    const uint32_t blocksW = (size->width + f.blockW - 1) / f.blockW;
+    const uint32_t blocksH = (size->height + f.blockH - 1) / f.blockH;
+    const uint32_t rowBytes = blocksW * f.blockBytes;
+    const uint32_t pitch =
+        src->layout.bytesPerRow != WGPU_COPY_STRIDE_UNDEFINED ? src->layout.bytesPerRow : rowBytes;
+    const uint32_t rows = src->layout.rowsPerImage != WGPU_COPY_STRIDE_UNDEFINED ? src->layout.rowsPerImage : blocksH;
+    const uint32_t layers = std::max<uint32_t>(size->depthOrArrayLayers, 1);
+    if (pitch < rowBytes || rows < blocksH) {
+        fail_once("a buffer-to-texture copy with rows shorter than the copy");
+        return;
+    }
+    const uint64_t need = uint64_t(pitch) * rows * (layers - 1) + uint64_t(pitch) * (blocksH - 1) + rowBytes;
+    DkGpuAddr from = 0;
+    uint64_t fromSize = 0;
+    if (!buffer_range(src->buffer, src->layout.offset, need, from, fromSize) || fromSize < need) {
+        fail_once("a buffer-to-texture copy from a buffer it does not know (or too small)");
+        return;
+    }
+    const DkCopyBuf cb = {from, pitch, pitch * rows};
+    const DkImageView view = level_view(t, dst->mipLevel);
+    // dkCmdBufCopyBufferToImage takes compressed rectangles in blocks (as dk_encode's copies)
+    const DkImageRect rect = {dst->origin.x / f.blockW, dst->origin.y / f.blockH, dst->origin.z,
+                              f.compressed ? blocksW : size->width, f.compressed ? blocksH : size->height, layers};
+    dkCmdBufBarrier(R.cmd, DkBarrier_Full, DkInvalidateFlags_Image);
+    dkCmdBufCopyBufferToImage(R.cmd, &cb, &view, &rect, 0);
+    barrier_after_writes();
+    encode_stats().copies++;
+}
 void dkw_CommandEncoderAddRef(WGPUCommandEncoder e) {
     if (!as_encoder(e)) wgpuCommandEncoderAddRef(e);
 }
@@ -1437,9 +1476,6 @@ DKW_FAILED(ComputePassEncoderWriteTimestamp, as_compute(p), (WGPUComputePassEnco
            (p, q, i))
 DKW_FAILED(CommandEncoderClearBuffer, as_encoder(e), (WGPUCommandEncoder e, WGPUBuffer b, uint64_t o, uint64_t n),
            (e, b, o, n))
-DKW_FAILED(CommandEncoderCopyBufferToTexture, as_encoder(e),
-           (WGPUCommandEncoder e, const WGPUTexelCopyBufferInfo* s, const WGPUTexelCopyTextureInfo* d, const WGPUExtent3D* n),
-           (e, s, d, n))
 DKW_FAILED(CommandEncoderCopyTextureToBuffer, as_encoder(e),
            (WGPUCommandEncoder e, const WGPUTexelCopyTextureInfo* s, const WGPUTexelCopyBufferInfo* d, const WGPUExtent3D* n),
            (e, s, d, n))

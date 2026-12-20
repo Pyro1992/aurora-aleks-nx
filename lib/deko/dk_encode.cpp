@@ -214,6 +214,33 @@ struct GpuClock {
     }
 } g_clock;
 
+// (switch2) every 600 timed frames: GPU time per frame of the whole frame and of the 10 dearest groups since the
+// last report (perf-lab.ini gpu_timing=always turns the timestamps on)
+void report_gpu_groups_locked() {
+    static uint64_t lastFrames = 0, lastTotal = 0;
+    static std::vector<uint64_t> lastNs;
+    if (g_groupFrames - lastFrames < 600) return;
+    const double frames = double(g_groupFrames - lastFrames);
+    std::vector<std::pair<uint64_t, size_t>> order;
+    lastNs.resize(g_groups.size(), 0);
+    for (size_t i = 0; i < g_groups.size(); i++) {
+        order.push_back({g_groups[i].ns - lastNs[i], i});
+    }
+    std::sort(order.begin(), order.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    char line[1024];
+    int n = snprintf(line, sizeof line, "GPU per frame over %.0f frames: %.2f ms in all |", frames,
+                     double(g_stats.gpuTotalNs - lastTotal) / frames / 1e6);
+    for (size_t k = 0; k < order.size() && k < 10 && n > 0 && size_t(n) < sizeof line; k++) {
+        if (order[k].first == 0) break;
+        n += snprintf(line + n, sizeof line - size_t(n), " %s %.2f ms;", g_groups[order[k].second].name,
+                      double(order[k].first) / frames / 1e6);
+    }
+    dklog("%s", line);
+    for (size_t i = 0; i < g_groups.size(); i++) lastNs[i] = g_groups[i].ns;
+    lastFrames = g_groupFrames;
+    lastTotal = g_stats.gpuTotalNs;
+}
+
 void read_marks(uint64_t frame) {
     Marks& m = g_marks[frame % swdk::kFrames];
     if (m.count >= 2) {
@@ -237,6 +264,7 @@ void read_marks(uint64_t frame) {
                 g.segments++;
                 g.draws += m.draws[i];
             }
+            report_gpu_groups_locked();
         } else {
             g_stats.gpuDropped++;
         }
@@ -1019,8 +1047,18 @@ void encode_pass(FramePacket& frame, RenderPass& pass) {
                 break;
             }
             break;
-        case CommandType::CustomDraw:
+        case CommandType::CustomDraw: {
+            // (switch2) a mod's draws inside the pass get a GPU group of their own (gpu_timing=always)
+            const uint16_t before = g_openGroup;
+            if (g_gpuTimers) {
+                gpu_mark(GpuWork::Efb);
+                g_openGroup = intern_group("mods: draws in the game's passes");
+            }
             modgfx_custom_draw(c.data.customDraw, pass, tw, th);
+            if (g_gpuTimers) {
+                gpu_mark(GpuWork::Efb);
+                g_openGroup = before;
+            }
             g_frame.workSinceTransfer = true;
             set_swizzle(swdk::C.flipY);
             if (lastViewport) {
@@ -1036,6 +1074,7 @@ void encode_pass(FramePacket& frame, RenderPass& pass) {
                 dkCmdBufSetScissors(R.cmd, 0, &s, 1);
             }
             break;
+        }
         case CommandType::DebugMarker:
 #if defined(AURORA_GFX_DEBUG_GROUPS)
             if (g_gpuTimers && c.data.debugMarkerIndex < frame.debugMarkers.size()) {
@@ -1282,7 +1321,15 @@ void encode_op(FramePacket& frame, const FrameOp& op) {
         break;
     case FrameOpType::EncoderTask:
         if (op.encoderTask) {
+            // (switch2) a mod's own passes and dispatches as one GPU group (gpu_timing=always)
+            if (g_gpuTimers) gpu_mark(GpuWork::Other);
             modgfx_encoder_task(frame, *op.encoderTask);
+            if (g_gpuTimers) {
+                const uint16_t before = g_openGroup;
+                g_openGroup = intern_group("mods: own passes and compute");
+                gpu_mark(GpuWork::Efb);
+                g_openGroup = before;
+            }
             g_frame.workSinceTransfer = true;
         }
         break;

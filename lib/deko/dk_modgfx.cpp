@@ -88,6 +88,25 @@ void fail_once(const std::string& what) {
     dklog("mods' gfx: %s (not done with deko3d; that mod goes to Vulkan from the next start)", what.c_str());
 }
 
+// (switch2 diagnostic) COS_DK_MODTRACE=1 (deko3d.ini): each mod draw, dispatch and copy is logged before it is sent,
+// so with log.flag the last line of a log that ends in a crash names the mod operation that the GPU died on
+bool mod_trace() {
+    static const bool on = swdk::env_long("COS_DK_MODTRACE", 0) != 0;
+    return on;
+}
+
+// (switch2 diagnostic) COS_DK_MODTRACE=1: every gfx-service call a mod makes, the first 200 of each function, is
+// logged as it starts (with log.flag each line reaches the card at once): a crash while a mod builds its resources
+// then shows the call it died in
+#define MOD_TRACE_CALL()                                                                                              \
+    do {                                                                                                              \
+        if (mod_trace()) {                                                                                            \
+            static std::atomic<int> calls{0};                                                                         \
+            const int c = calls.fetch_add(1, std::memory_order_relaxed);                                              \
+            if (c < 200) dklog("mod call: %s #%d", __func__, c + 1);                                                  \
+        }                                                                                                             \
+    } while (0)
+
 void note_once(const char* what) {
     static std::mutex m;
     static std::vector<std::string> seen;
@@ -404,12 +423,6 @@ bool stage_code(WGPUShaderModule module, WGPUStringView entryPoint, ShaderStage 
     return true;
 }
 
-// (switch2 diagnostic) COS_DK_MODTRACE=1 (deko3d.ini): each mod draw, dispatch and copy is logged before it is sent,
-// so with log.flag the last line of a log that ends in a crash names the mod operation that the GPU died on
-bool mod_trace() {
-    static const bool on = swdk::env_long("COS_DK_MODTRACE", 0) != 0;
-    return on;
-}
 
 void defaults(ModPipe* p) {
     memset(&p->rasterizer, 0, sizeof p->rasterizer);
@@ -919,22 +932,26 @@ namespace {
 // objects whose deko3d shadows Aurora's --wrap'ed creators make (dk_objects.cpp): the plain names here are
 // those wrappers (the executable links with -Wl,--wrap=<name>), which forward to Dawn when deko3d is off
 WGPUTexture dkw_DeviceCreateTexture(WGPUDevice device, const WGPUTextureDescriptor* d) {
+    MOD_TRACE_CALL();
     return wgpuDeviceCreateTexture(device, d);
 }
 void dkw_TextureAddRef(WGPUTexture t) { wgpuTextureAddRef(t); }
 void dkw_TextureRelease(WGPUTexture t) { wgpuTextureRelease(t); }
 WGPUTextureView dkw_TextureCreateView(WGPUTexture t, const WGPUTextureViewDescriptor* d) {
+    MOD_TRACE_CALL();
     return wgpuTextureCreateView(t, d);
 }
 void dkw_TextureViewAddRef(WGPUTextureView v) { wgpuTextureViewAddRef(v); }
 void dkw_TextureViewRelease(WGPUTextureView v) { wgpuTextureViewRelease(v); }
 WGPUSampler dkw_DeviceCreateSampler(WGPUDevice device, const WGPUSamplerDescriptor* d) {
+    MOD_TRACE_CALL();
     return wgpuDeviceCreateSampler(device, d);
 }
 void dkw_SamplerAddRef(WGPUSampler s) { wgpuSamplerAddRef(s); }
 void dkw_SamplerRelease(WGPUSampler s) { wgpuSamplerRelease(s); }
 
 WGPUBindGroupLayout dkw_DeviceCreateBindGroupLayout(WGPUDevice device, const WGPUBindGroupLayoutDescriptor* d) {
+    MOD_TRACE_CALL();
     WGPUBindGroupLayout l = wgpuDeviceCreateBindGroupLayout(device, d);
     if (!l || !d || !aurora_dk_active()) return l;
     std::vector<uint32_t> dynamic;
@@ -947,6 +964,7 @@ WGPUBindGroupLayout dkw_DeviceCreateBindGroupLayout(WGPUDevice device, const WGP
 }
 
 WGPUBindGroup dkw_DeviceCreateBindGroup(WGPUDevice device, const WGPUBindGroupDescriptor* d) {
+    MOD_TRACE_CALL();
     WGPUBindGroup g = wgpuDeviceCreateBindGroup(device, d);
     if (!g || !d || !aurora_dk_active()) return g;
     Group group;
@@ -970,6 +988,7 @@ void dkw_BindGroupAddRef(WGPUBindGroup g) { group_addref(g); }
 void dkw_BindGroupRelease(WGPUBindGroup g) { group_release(g); }
 
 WGPUShaderModule dkw_DeviceCreateShaderModule(WGPUDevice device, const WGPUShaderModuleDescriptor* d) {
+    MOD_TRACE_CALL();
     WGPUShaderModule m = wgpuDeviceCreateShaderModule(device, d);
     if (!m || !d || !aurora_dk_active()) return m;
     for (const WGPUChainedStruct* c = d->nextInChain; c; c = c->next) {
@@ -981,6 +1000,7 @@ WGPUShaderModule dkw_DeviceCreateShaderModule(WGPUDevice device, const WGPUShade
     return m;
 }
 void dkw_ShaderModuleAddRef(WGPUShaderModule m) {
+    MOD_TRACE_CALL();
     if (aurora_dk_active()) {
         std::unique_lock<std::shared_mutex> lock(g_mutex);
         if (auto it = g_modules.find(m); it != g_modules.end()) it->second.refs++;
@@ -988,6 +1008,7 @@ void dkw_ShaderModuleAddRef(WGPUShaderModule m) {
     wgpuShaderModuleAddRef(m);
 }
 void dkw_ShaderModuleRelease(WGPUShaderModule m) {
+    MOD_TRACE_CALL();
     if (aurora_dk_active()) {
         std::unique_lock<std::shared_mutex> lock(g_mutex);
         if (auto it = g_modules.find(m); it != g_modules.end() && --it->second.refs <= 0) g_modules.erase(it);
@@ -996,6 +1017,7 @@ void dkw_ShaderModuleRelease(WGPUShaderModule m) {
 }
 
 WGPURenderPipeline dkw_DeviceCreateRenderPipeline(WGPUDevice device, const WGPURenderPipelineDescriptor* d) {
+    MOD_TRACE_CALL();
     WGPURenderPipeline p = wgpuDeviceCreateRenderPipeline(device, d);
     if (!p || !d || !aurora_dk_active()) return p;
     ModPipe* pipe = build_render(*d);
@@ -1004,6 +1026,7 @@ WGPURenderPipeline dkw_DeviceCreateRenderPipeline(WGPUDevice device, const WGPUR
     return p;
 }
 WGPUComputePipeline dkw_DeviceCreateComputePipeline(WGPUDevice device, const WGPUComputePipelineDescriptor* d) {
+    MOD_TRACE_CALL();
     WGPUComputePipeline p = wgpuDeviceCreateComputePipeline(device, d);
     if (!p || !d || !aurora_dk_active()) return p;
     ModPipe* pipe = build_compute(*d);
@@ -1013,6 +1036,7 @@ WGPUComputePipeline dkw_DeviceCreateComputePipeline(WGPUDevice device, const WGP
 }
 
 WGPUBuffer dkw_DeviceCreateBuffer(WGPUDevice device, const WGPUBufferDescriptor* d) {
+    MOD_TRACE_CALL();
     WGPUBuffer h = wgpuDeviceCreateBuffer(device, d);
     if (!h || !d || !aurora_dk_active()) return h;
     auto* b = new Buf;
@@ -1032,26 +1056,31 @@ WGPUBuffer dkw_DeviceCreateBuffer(WGPUDevice device, const WGPUBufferDescriptor*
     return h;
 }
 void dkw_BufferAddRef(WGPUBuffer h) {
+    MOD_TRACE_CALL();
     if (Buf* b = aurora_dk_active() ? find_in(g_buffers, h) : nullptr) b->refs.fetch_add(1, std::memory_order_relaxed);
     wgpuBufferAddRef(h);
 }
 void dkw_BufferRelease(WGPUBuffer h) {
+    MOD_TRACE_CALL();
     if (Buf* b = aurora_dk_active() ? find_in(g_buffers, h) : nullptr) unref(b);
     wgpuBufferRelease(h);
 }
 void* dkw_BufferGetMappedRange(WGPUBuffer h, size_t offset, size_t size) {
+    MOD_TRACE_CALL();
     Buf* b = aurora_dk_active() ? find_in(g_buffers, h) : nullptr;
     if (!b) return wgpuBufferGetMappedRange(h, offset, size);
     std::shared_lock<std::shared_mutex> lock(g_mutex);
     return b->mapped && offset < b->size ? b->block.cpu + offset : nullptr;
 }
 const void* dkw_BufferGetConstMappedRange(WGPUBuffer h, size_t offset, size_t size) {
+    MOD_TRACE_CALL();
     Buf* b = aurora_dk_active() ? find_in(g_buffers, h) : nullptr;
     if (!b) return wgpuBufferGetConstMappedRange(h, offset, size);
     std::shared_lock<std::shared_mutex> lock(g_mutex);
     return b->mapped && offset < b->size ? b->block.cpu + offset : nullptr;
 }
 void dkw_BufferUnmap(WGPUBuffer h) {
+    MOD_TRACE_CALL();
     Buf* b = aurora_dk_active() ? find_in(g_buffers, h) : nullptr;
     if (!b) return wgpuBufferUnmap(h);
     bool dawn = false;
@@ -1065,6 +1094,7 @@ void dkw_BufferUnmap(WGPUBuffer h) {
 std::atomic<uint64_t> g_futures{0};
 WGPUFuture dkw_BufferMapAsync(WGPUBuffer h, WGPUMapMode mode, size_t offset, size_t size,
                               WGPUBufferMapCallbackInfo callback) {
+    MOD_TRACE_CALL();
     Buf* b = aurora_dk_active() ? find_in(g_buffers, h) : nullptr;
     if (!b) return wgpuBufferMapAsync(h, mode, offset, size, callback);
     std::unique_lock<std::shared_mutex> lock(g_mutex);
@@ -1075,10 +1105,12 @@ WGPUFuture dkw_BufferMapAsync(WGPUBuffer h, WGPUMapMode mode, size_t offset, siz
     return WGPUFuture{g_futures.fetch_add(1, std::memory_order_relaxed) + 1};
 }
 void dkw_InstanceProcessEvents(WGPUInstance instance) {
+    MOD_TRACE_CALL();
     wgpuInstanceProcessEvents(instance);
     if (aurora_dk_active()) complete_maps();
 }
 void dkw_QueueWriteBuffer(WGPUQueue queue, WGPUBuffer h, uint64_t offset, const void* data, size_t size) {
+    MOD_TRACE_CALL();
     Buf* b = aurora_dk_active() ? find_in(g_buffers, h) : nullptr;
     if (!b) return wgpuQueueWriteBuffer(queue, h, offset, data, size);
     if (offset >= b->size || size == 0) return;
@@ -1104,6 +1136,7 @@ void dkw_QueueWriteBuffer(WGPUQueue queue, WGPUBuffer h, uint64_t offset, const 
 }
 void dkw_QueueWriteTexture(WGPUQueue queue, const WGPUTexelCopyTextureInfo* dst, const void* data, size_t dataSize,
                            const WGPUTexelCopyBufferLayout* layout, const WGPUExtent3D* size) {
+    MOD_TRACE_CALL();
     Tex* t = aurora_dk_active() ? find_texture(dst->texture) : nullptr;
     if (!t) return wgpuQueueWriteTexture(queue, dst, data, dataSize, layout, size);
     const FormatInfo f = format_info(t->wformat);
@@ -1139,6 +1172,7 @@ void dkw_QueueWriteTexture(WGPUQueue queue, const WGPUTexelCopyTextureInfo* dst,
     g_writes.push_back(w);
 }
 void dkw_QueueSubmit(WGPUQueue queue, size_t count, const WGPUCommandBuffer* buffers) {
+    MOD_TRACE_CALL();
     // a mod's own command encoder recorded into Dawn's Null device: nothing of it would reach the GPU
     if (aurora_dk_active() && count) fail_once("a mod's own command buffer (work outside the gfx service's callbacks)");
     wgpuQueueSubmit(queue, count, buffers);
@@ -1146,24 +1180,28 @@ void dkw_QueueSubmit(WGPUQueue queue, size_t count, const WGPUCommandBuffer* buf
 
 // -- render passes
 void dkw_RenderPassEncoderSetPipeline(WGPURenderPassEncoder p, WGPURenderPipeline pipeline) {
+    MOD_TRACE_CALL();
     ModPass* m = as_pass(p);
     if (!m) return wgpuRenderPassEncoderSetPipeline(p, pipeline);
     m->st.pipe = find_in(g_pipes, pipeline);
 }
 void dkw_RenderPassEncoderSetBindGroup(WGPURenderPassEncoder p, uint32_t index, WGPUBindGroup group, size_t count,
                                        const uint32_t* offsets) {
+    MOD_TRACE_CALL();
     ModPass* m = as_pass(p);
     if (!m) return wgpuRenderPassEncoderSetBindGroup(p, index, group, count, offsets);
     set_group(m->st, index, group, count, offsets);
 }
 void dkw_RenderPassEncoderSetVertexBuffer(WGPURenderPassEncoder p, uint32_t slot, WGPUBuffer buffer, uint64_t offset,
                                           uint64_t size) {
+    MOD_TRACE_CALL();
     ModPass* m = as_pass(p);
     if (!m) return wgpuRenderPassEncoderSetVertexBuffer(p, slot, buffer, offset, size);
     if (slot < 16) m->st.vertex[slot] = {buffer, offset, size};
 }
 void dkw_RenderPassEncoderSetIndexBuffer(WGPURenderPassEncoder p, WGPUBuffer buffer, WGPUIndexFormat format,
                                          uint64_t offset, uint64_t size) {
+    MOD_TRACE_CALL();
     ModPass* m = as_pass(p);
     if (!m) return wgpuRenderPassEncoderSetIndexBuffer(p, buffer, format, offset, size);
     m->st.index = {buffer, offset, size};
@@ -1171,6 +1209,7 @@ void dkw_RenderPassEncoderSetIndexBuffer(WGPURenderPassEncoder p, WGPUBuffer buf
 }
 void dkw_RenderPassEncoderSetViewport(WGPURenderPassEncoder p, float x, float y, float w, float h, float minDepth,
                                       float maxDepth) {
+    MOD_TRACE_CALL();
     ModPass* m = as_pass(p);
     if (!m) return wgpuRenderPassEncoderSetViewport(p, x, y, w, h, minDepth, maxDepth);
     if (!(w > 0.f) || !(h > 0.f) || m->dead) return;
@@ -1178,6 +1217,7 @@ void dkw_RenderPassEncoderSetViewport(WGPURenderPassEncoder p, float x, float y,
     dkCmdBufSetViewports(R.cmd, 0, &v, 1);
 }
 void dkw_RenderPassEncoderSetScissorRect(WGPURenderPassEncoder p, uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
+    MOD_TRACE_CALL();
     ModPass* m = as_pass(p);
     if (!m) return wgpuRenderPassEncoderSetScissorRect(p, x, y, w, h);
     if (m->dead) return;
@@ -1187,16 +1227,19 @@ void dkw_RenderPassEncoderSetScissorRect(WGPURenderPassEncoder p, uint32_t x, ui
     dkCmdBufSetScissors(R.cmd, 0, &s, 1);
 }
 void dkw_RenderPassEncoderSetBlendConstant(WGPURenderPassEncoder p, const WGPUColor* c) {
+    MOD_TRACE_CALL();
     ModPass* m = as_pass(p);
     if (!m) return wgpuRenderPassEncoderSetBlendConstant(p, c);
     dkCmdBufSetBlendConst(R.cmd, float(c->r), float(c->g), float(c->b), float(c->a));
 }
 void dkw_RenderPassEncoderSetStencilReference(WGPURenderPassEncoder p, uint32_t reference) {
+    MOD_TRACE_CALL();
     // (mods' pipelines get no stencil test here, so the reference has nothing to feed)
     if (!as_pass(p)) wgpuRenderPassEncoderSetStencilReference(p, reference);
 }
 void dkw_RenderPassEncoderDraw(WGPURenderPassEncoder p, uint32_t vertices, uint32_t instances, uint32_t firstVertex,
                                uint32_t firstInstance) {
+    MOD_TRACE_CALL();
     ModPass* m = as_pass(p);
     if (!m) return wgpuRenderPassEncoderDraw(p, vertices, instances, firstVertex, firstInstance);
     if (!prepare_draw(*m)) return;
@@ -1208,6 +1251,7 @@ void dkw_RenderPassEncoderDraw(WGPURenderPassEncoder p, uint32_t vertices, uint3
 }
 void dkw_RenderPassEncoderDrawIndexed(WGPURenderPassEncoder p, uint32_t indices, uint32_t instances,
                                       uint32_t firstIndex, int32_t baseVertex, uint32_t firstInstance) {
+    MOD_TRACE_CALL();
     ModPass* m = as_pass(p);
     if (!m) return wgpuRenderPassEncoderDrawIndexed(p, indices, instances, firstIndex, baseVertex, firstInstance);
     DkGpuAddr addr = 0;
@@ -1227,6 +1271,7 @@ void dkw_RenderPassEncoderDrawIndexed(WGPURenderPassEncoder p, uint32_t indices,
                      (void*)m->st.pipe, indices, firstIndex, baseVertex, instances);
 }
 void dkw_RenderPassEncoderEnd(WGPURenderPassEncoder p) {
+    MOD_TRACE_CALL();
     ModPass* m = as_pass(p);
     if (!m) return wgpuRenderPassEncoderEnd(p);
     if (m->scene || m->ended) return;  // (the scene pass is Aurora's)
@@ -1235,11 +1280,13 @@ void dkw_RenderPassEncoderEnd(WGPURenderPassEncoder p) {
     if (!m->dead) dkCmdBufBarrier(R.cmd, DkBarrier_Fragments, kGpuWritten);
 }
 void dkw_RenderPassEncoderAddRef(WGPURenderPassEncoder p) {
+    MOD_TRACE_CALL();
     ModPass* m = as_pass(p);
     if (!m) return wgpuRenderPassEncoderAddRef(p);
     m->refs.fetch_add(1, std::memory_order_relaxed);
 }
 void dkw_RenderPassEncoderRelease(WGPURenderPassEncoder p) {
+    MOD_TRACE_CALL();
     ModPass* m = as_pass(p);
     if (!m) return wgpuRenderPassEncoderRelease(p);
     if (m->scene || m->refs.fetch_sub(1, std::memory_order_acq_rel) != 1) return;
@@ -1249,17 +1296,20 @@ void dkw_RenderPassEncoderRelease(WGPURenderPassEncoder p) {
 
 // -- compute passes
 void dkw_ComputePassEncoderSetPipeline(WGPUComputePassEncoder p, WGPUComputePipeline pipeline) {
+    MOD_TRACE_CALL();
     ModCompute* m = as_compute(p);
     if (!m) return wgpuComputePassEncoderSetPipeline(p, pipeline);
     m->st.pipe = find_in(g_pipes, pipeline);
 }
 void dkw_ComputePassEncoderSetBindGroup(WGPUComputePassEncoder p, uint32_t index, WGPUBindGroup group, size_t count,
                                         const uint32_t* offsets) {
+    MOD_TRACE_CALL();
     ModCompute* m = as_compute(p);
     if (!m) return wgpuComputePassEncoderSetBindGroup(p, index, group, count, offsets);
     set_group(m->st, index, group, count, offsets);
 }
 void dkw_ComputePassEncoderDispatchWorkgroups(WGPUComputePassEncoder p, uint32_t x, uint32_t y, uint32_t z) {
+    MOD_TRACE_CALL();
     ModCompute* m = as_compute(p);
     if (!m) return wgpuComputePassEncoderDispatchWorkgroups(p, x, y, z);
     ModPipe* pipe = m->st.pipe;
@@ -1275,6 +1325,7 @@ void dkw_ComputePassEncoderDispatchWorkgroups(WGPUComputePassEncoder p, uint32_t
     swdk::sync_point("mod dispatch: pipeline %p, %ux%ux%u groups", (void*)pipe, x, y, z);
 }
 void dkw_ComputePassEncoderEnd(WGPUComputePassEncoder p) {
+    MOD_TRACE_CALL();
     ModCompute* m = as_compute(p);
     if (!m) return wgpuComputePassEncoderEnd(p);
     if (m->ended) return;
@@ -1283,11 +1334,13 @@ void dkw_ComputePassEncoderEnd(WGPUComputePassEncoder p) {
     barrier_after_writes();
 }
 void dkw_ComputePassEncoderAddRef(WGPUComputePassEncoder p) {
+    MOD_TRACE_CALL();
     ModCompute* m = as_compute(p);
     if (!m) return wgpuComputePassEncoderAddRef(p);
     m->refs.fetch_add(1, std::memory_order_relaxed);
 }
 void dkw_ComputePassEncoderRelease(WGPUComputePassEncoder p) {
+    MOD_TRACE_CALL();
     ModCompute* m = as_compute(p);
     if (!m) return wgpuComputePassEncoderRelease(p);
     if (m->refs.fetch_sub(1, std::memory_order_acq_rel) != 1) return;
@@ -1297,10 +1350,12 @@ void dkw_ComputePassEncoderRelease(WGPUComputePassEncoder p) {
 
 // -- the task's command encoder
 WGPUComputePassEncoder dkw_CommandEncoderBeginComputePass(WGPUCommandEncoder e, const WGPUComputePassDescriptor* d) {
+    MOD_TRACE_CALL();
     if (!as_encoder(e)) return wgpuCommandEncoderBeginComputePass(e, d);
     return reinterpret_cast<WGPUComputePassEncoder>(new ModCompute);
 }
 WGPURenderPassEncoder dkw_CommandEncoderBeginRenderPass(WGPUCommandEncoder e, const WGPURenderPassDescriptor* d) {
+    MOD_TRACE_CALL();
     if (!as_encoder(e)) return wgpuCommandEncoderBeginRenderPass(e, d);
     auto* m = new ModPass;
     DkImageView colors[8];
@@ -1369,6 +1424,7 @@ WGPURenderPassEncoder dkw_CommandEncoderBeginRenderPass(WGPUCommandEncoder e, co
 }
 void dkw_CommandEncoderCopyBufferToBuffer(WGPUCommandEncoder e, WGPUBuffer src, uint64_t srcOffset, WGPUBuffer dst,
                                           uint64_t dstOffset, uint64_t size) {
+    MOD_TRACE_CALL();
     if (!as_encoder(e)) return wgpuCommandEncoderCopyBufferToBuffer(e, src, srcOffset, dst, dstOffset, size);
     DkGpuAddr from = 0, to = 0;
     uint64_t fromSize = 0, toSize = 0;
@@ -1384,6 +1440,7 @@ void dkw_CommandEncoderCopyBufferToBuffer(WGPUCommandEncoder e, WGPUBuffer src, 
 }
 void dkw_CommandEncoderCopyTextureToTexture(WGPUCommandEncoder e, const WGPUTexelCopyTextureInfo* src,
                                             const WGPUTexelCopyTextureInfo* dst, const WGPUExtent3D* size) {
+    MOD_TRACE_CALL();
     if (!as_encoder(e)) return wgpuCommandEncoderCopyTextureToTexture(e, src, dst, size);
     Tex* s = find_texture(src->texture);
     Tex* d = find_texture(dst->texture);
@@ -1416,6 +1473,7 @@ void dkw_CommandEncoderCopyTextureToTexture(WGPUCommandEncoder e, const WGPUTexe
 // modgfx_flush_writes does for QueueWriteTexture: rows of blocks for compressed formats, the buffer's own pitch.
 void dkw_CommandEncoderCopyBufferToTexture(WGPUCommandEncoder e, const WGPUTexelCopyBufferInfo* src,
                                            const WGPUTexelCopyTextureInfo* dst, const WGPUExtent3D* size) {
+    MOD_TRACE_CALL();
     if (!as_encoder(e)) return wgpuCommandEncoderCopyBufferToTexture(e, src, dst, size);
     Tex* t = find_texture(dst->texture);
     if (!t || !t->valid || dst->mipLevel >= t->mips || size->width == 0 || size->height == 0) {
@@ -1453,12 +1511,15 @@ void dkw_CommandEncoderCopyBufferToTexture(WGPUCommandEncoder e, const WGPUTexel
     swdk::sync_point("mod copy (%s)", __func__);
 }
 void dkw_CommandEncoderAddRef(WGPUCommandEncoder e) {
+    MOD_TRACE_CALL();
     if (!as_encoder(e)) wgpuCommandEncoderAddRef(e);
 }
 void dkw_CommandEncoderRelease(WGPUCommandEncoder e) {
+    MOD_TRACE_CALL();
     if (!as_encoder(e)) wgpuCommandEncoderRelease(e);
 }
 WGPUCommandBuffer dkw_CommandEncoderFinish(WGPUCommandEncoder e, const WGPUCommandBufferDescriptor* d) {
+    MOD_TRACE_CALL();
     if (!as_encoder(e)) return wgpuCommandEncoderFinish(e, d);
     fail_once("wgpuCommandEncoderFinish on the frame's encoder (the gfx service says never)");
     return nullptr;

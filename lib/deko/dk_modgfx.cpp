@@ -64,6 +64,26 @@ using swdk::SlotBinding;
 
 namespace {
 
+// (switch2) Dawn runs Tint on the caller's thread when a mod creates a shader module or a pipeline: Twilit Essentials'
+// grass shader (89 KiB of WGSL) went past the stack of the game thread it was created from, and the system ended the
+// game ("the software was closed because an error occurred") with nothing in the log. Those calls get a thread of
+// their own with a large stack, as the WGSL -> GLSL translation below already has.
+constexpr size_t kTintStack = 4u << 20;
+template <typename F>
+auto on_large_stack(F&& f) -> decltype(f()) {
+    decltype(f()) result{};
+    bool ran = false;
+    thread::LargeStackThread worker;
+    if (worker.start(kTintStack, [&] {
+            result = f();
+            ran = true;
+        })) {
+        worker.join();
+    }
+    return ran ? result : f();
+}
+
+
 constexpr uint64_t kMagicPass = 0x73736170646f6d31ull;     // "1modpass"
 constexpr uint64_t kMagicCompute = 0x706d6f63646f6d31ull;  // "1modcomp"
 constexpr uint64_t kMagicEncoder = 0x636e6564646f6d31ull;  // "1moddenc"
@@ -377,7 +397,7 @@ bool stage_code(WGPUShaderModule module, WGPUStringView entryPoint, ShaderStage 
         // (AnalyzeUniformity). Tint runs on a thread of its own with 1 MiB, as the pipeline compilation thread does.
         bool ran = false;
         thread::LargeStackThread translator;
-        if (translator.start(1u << 20, [&] {
+        if (translator.start(kTintStack, [&] {
                 if (entry.empty()) entry = swdk::entry_point_of(wgsl, stage, &error);
                 if (!entry.empty()) r = swdk::wgsl_to_glsl(wgsl, entry, stage, swdk::BindingScheme::Sequential);
                 ran = true;
@@ -989,7 +1009,7 @@ void dkw_BindGroupRelease(WGPUBindGroup g) { group_release(g); }
 
 WGPUShaderModule dkw_DeviceCreateShaderModule(WGPUDevice device, const WGPUShaderModuleDescriptor* d) {
     MOD_TRACE_CALL();
-    WGPUShaderModule m = wgpuDeviceCreateShaderModule(device, d);
+    WGPUShaderModule m = on_large_stack([&] { return wgpuDeviceCreateShaderModule(device, d); });
     if (!m || !d || !aurora_dk_active()) return m;
     for (const WGPUChainedStruct* c = d->nextInChain; c; c = c->next) {
         if (c->sType != WGPUSType_ShaderSourceWGSL) continue;
@@ -1018,7 +1038,7 @@ void dkw_ShaderModuleRelease(WGPUShaderModule m) {
 
 WGPURenderPipeline dkw_DeviceCreateRenderPipeline(WGPUDevice device, const WGPURenderPipelineDescriptor* d) {
     MOD_TRACE_CALL();
-    WGPURenderPipeline p = wgpuDeviceCreateRenderPipeline(device, d);
+    WGPURenderPipeline p = on_large_stack([&] { return wgpuDeviceCreateRenderPipeline(device, d); });
     if (!p || !d || !aurora_dk_active()) return p;
     ModPipe* pipe = build_render(*d);
     std::unique_lock<std::shared_mutex> lock(g_mutex);
@@ -1027,7 +1047,7 @@ WGPURenderPipeline dkw_DeviceCreateRenderPipeline(WGPUDevice device, const WGPUR
 }
 WGPUComputePipeline dkw_DeviceCreateComputePipeline(WGPUDevice device, const WGPUComputePipelineDescriptor* d) {
     MOD_TRACE_CALL();
-    WGPUComputePipeline p = wgpuDeviceCreateComputePipeline(device, d);
+    WGPUComputePipeline p = on_large_stack([&] { return wgpuDeviceCreateComputePipeline(device, d); });
     if (!p || !d || !aurora_dk_active()) return p;
     ModPipe* pipe = build_compute(*d);
     std::unique_lock<std::shared_mutex> lock(g_mutex);
